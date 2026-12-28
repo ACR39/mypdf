@@ -1,6 +1,6 @@
 // Menampilkan versi yang sedang dipakai dan membandingkannya dengan versi di server.
 (()=>{
- const V="1.1.0", TGL="28 Des 2026", el=document.getElementById("ver");
+ const V="1.1.1", TGL="28 Des 2026", el=document.getElementById("ver");
  const show=t=>{el.textContent="v"+V+" ("+TGL+")"+t};
  const cek=async()=>{
   try{

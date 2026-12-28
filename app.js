@@ -960,7 +960,7 @@ async function drawForm(f){
   const box=$("#selBox"); box.hidden=false; frmFile=f; frmGet=[];
   box.innerHTML='<div class="sh"><div><b>Kolom formulir</b><span class="badge"></span></div></div><div id="frmList">Membaca formulir…</div>';
   try{
-    const P=PDFLib, doc=await P.PDFDocument.load(f.bytes,{ignoreEncryption:true}), fields=doc.getForm().getFields(), pages=doc.getPages(), list=$("#frmList"); if(frmFile!==f||!list) return;
+    const P=PDFLib, doc=await P.PDFDocument.load(f.bytes), fields=doc.getForm().getFields(), pages=doc.getPages(), list=$("#frmList"); if(frmFile!==f||!list) return;
     list.textContent=""; let skipped=0;
     for(const fl of fields){
       const name=fl.getName(); let pn=""; try{const wd=fl.acroField.getWidgets()[0], pr=wd&&wd.P&&wd.P(), ix=pr?pages.findIndex(q=>q.ref===pr):-1; if(ix>=0) pn=" (hal. "+(ix+1)+")"}catch(e){}
@@ -1098,7 +1098,40 @@ function parseRanges(s,max){
   if(!res.length) throw new Error("Isi halaman yang ingin diambil.");
   return res;
 }
-async function extract(src,idx){const o=await PDFLib.PDFDocument.create();(await o.copyPages(src,idx)).forEach(p=>o.addPage(p));return o.save()}
+/* Menyalin halaman tanpa membawa isi halaman lain (lewat tautan, formulir, atau sumber daya bersama). */
+async function salinHalaman(out,src,idx){
+  const L=PDFLib, N=x=>L.PDFName.of(x), ctx=src.context, pages=src.getPages(), dipilih=new Set(idx);
+  const annots=pg=>{const a=pg.node.lookup(N("Annots")); return a instanceof L.PDFArray?a.asArray().filter(r=>r instanceof L.PDFRef):[]};
+  const tetap=new Set(idx.flatMap(i=>annots(pages[i])).map(String)), sembunyi=new Map(), res=new Map();
+  pages.forEach((pg,i)=>{ if(dipilih.has(i)) return; for(const r of [pg.ref,...annots(pg)]) if(!tetap.has(String(r))) sembunyi.set(r,ctx.lookup(r)) });
+  try{
+    for(const i of dipilih){ const node=pages[i].node, lama=node.get(N("Resources")), baru=pangkasSumber(src,node); if(baru){ res.set(node,lama); node.set(N("Resources"),baru) } }
+    for(const r of sembunyi.keys()) ctx.assign(r,L.PDFNull);
+    return await out.copyPages(src,idx);
+  } finally {
+    for(const [r,o] of sembunyi) if(o) ctx.assign(r,o);
+    for(const [node,lama] of res){ if(lama) node.set(N("Resources"),lama); else node.delete(N("Resources")) }
+  }
+}
+/* Buang gambar/XObject yang tidak dipakai halaman ini. Kalau ragu, kembalikan null (tidak diubah). */
+function pangkasSumber(src,node){
+  const L=PDFLib, N=x=>L.PDFName.of(x), ctx=src.context;
+  try{
+    const r=node.Resources(), xo=r&&r.lookup(N("XObject")); if(!(xo instanceof L.PDFDict)) return null;
+    let c=node.lookup(N("Contents")); c=c instanceof L.PDFArray?c.asArray().map(x=>ctx.lookup(x)):c?[c]:[];
+    let teks="";
+    for(const st of c){ const u=st instanceof L.PDFRawStream?L.decodePDFRawStream(st).decode():st.getUnencodedContents(); for(let i=0;i<u.length;i+=32768) teks+=String.fromCharCode.apply(null,u.subarray(i,i+32768)); teks+="\n" }
+    const pakai=new Set([...teks.matchAll(/\/([^\s\/\[\]<>()]+)\s*Do(?![A-Za-z])/g)].map(m=>m[1].replace(/#([0-9a-fA-F]{2})/g,(_,h)=>String.fromCharCode(parseInt(h,16)))));
+    const baru=ctx.obj({});
+    for(const [k,v] of xo.entries()){
+      if(!pakai.has(k.decodeText())) continue;
+      const o=ctx.lookup(v); if(o&&o.dict&&o.dict.get(N("Subtype"))===N("Form")&&!o.dict.get(N("Resources"))) return null;
+      baru.set(k,v);
+    }
+    const hasil=ctx.obj({}); for(const [k,v] of r.entries()) hasil.set(k,v); hasil.set(N("XObject"),baru); return hasil;
+  }catch(e){ return null }
+}
+async function extract(src,idx){const o=await PDFLib.PDFDocument.create();(await salinHalaman(o,src,idx)).forEach(p=>o.addPage(p));return o.save()}
 const LADDERK=[[0.85,1],[0.8,0.9],[0.7,0.8],[0.65,0.75],[0.55,0.65],[0.5,0.5],[0.4,0.4],[0.35,0.33],[0.3,0.25],[0.25,0.2],[0.2,0.15],[0.18,0.12]];
 const CT={keep:[[0.8,1],[0.65,0.75],[0.5,0.5]],flat:[[0.8,1.5],[0.6,1.2],[0.4,1.0]]};
 const LADDER=[[0.85,1.6],[0.75,1.4],[0.65,1.2],[0.55,1.0],[0.45,0.85],[0.35,0.7],[0.3,0.55],[0.25,0.45],[0.2,0.35]];
@@ -1464,13 +1497,13 @@ async function wmPreview(){
     if(!files.length) throw new Error("Tambahkan berkas PDF terlebih dahulu.");
     const f=files[sel]||files[0], o=wmOpts();
     setSt("Membuat pratinjau…");
-    const src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), one=await PDFLib.PDFDocument.create();
-    (await one.copyPages(src,[0])).forEach(pg=>one.addPage(pg));
+    const src=await PDFLib.PDFDocument.load(f.bytes), one=await PDFLib.PDFDocument.create();
+    (await salinHalaman(one,src,[0])).forEach(pg=>one.addPage(pg));
     await applyWM(one,[0],o);
     const items=await pagesToImages({name:"pv.pdf",bytes:await one.save(),pages:1},[0],"jpg",.85,.9);
     const img=document.createElement("img"); img.alt="Pratinjau watermark halaman pertama";
     img.src=URL.createObjectURL(new Blob([items[0].bytes],{type:"image/jpeg"})); box.append(img); setSt("");
-  }catch(e){ setSt(e&&e.message||String(e),"err") }
+  }catch(e){ setSt(/is encrypted/i.test(e&&e.message||"")?"PDF ini terkunci (berpassword atau dibatasi izinnya), jadi alat ini tidak bisa mengubahnya. Buka kuncinya dulu, lalu tambahkan lagi.":e&&e.message||String(e),"err") }
 }
 /* tanda tangan & metadata */
 async function pgCanvas(f,i,dpi,maxPx){
@@ -1618,7 +1651,7 @@ function txPaint(){
 window.addEventListener("resize",()=>{try{if(tool==="addt")txPaint()}catch(e){}});
 async function drawAddt(f){
   const box=$("#selBox");
-  if(txFile!==f){txFile=f;txPg=0;txItems=[];txSel=-1;txDim=[]; try{const d=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true,updateMetadata:false}); txDim=d.getPages().map(p=>{const s=p.getSize();return {w:s.width,h:s.height,rot:p.getRotation().angle}})}catch(e){}}
+  if(txFile!==f){txFile=f;txPg=0;txItems=[];txSel=-1;txDim=[]; try{const d=await PDFLib.PDFDocument.load(f.bytes,{updateMetadata:false}); txDim=d.getPages().map(p=>{const s=p.getSize();return {w:s.width,h:s.height,rot:p.getRotation().angle}})}catch(e){}}
   box.hidden=false;
   box.innerHTML='<div class="sh"><div><b>Pratinjau halaman</b><span id="txn" class="meta"></span></div></div><div class="sgbar"><button class="btn sm" id="tx0" aria-label="Halaman sebelumnya">◀</button><span id="sgn"></span><button class="btn sm" id="tx1" aria-label="Halaman berikutnya">▶</button></div><div class="sgv" id="txv"></div>';
   const show=()=>{
@@ -1662,7 +1695,7 @@ async function sgGet(){
 async function mtRead(){
   try{
     if(!files.length) throw new Error("Tambahkan berkas PDF terlebih dahulu.");
-    const f=files[sel]||files[0], d=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true,updateMetadata:false});
+    const f=files[sel]||files[0], d=await PDFLib.PDFDocument.load(f.bytes,{updateMetadata:false});
     $("#mtT").value=d.getTitle()||""; $("#mtA").value=d.getAuthor()||""; $("#mtS").value=d.getSubject()||""; $("#mtK").value=d.getKeywords()||"";
     setSt("Metadata dibaca dari "+f.name+".");
   }catch(e){setSt(e&&e.message||String(e),"err")}
@@ -1692,7 +1725,7 @@ function ckUnpredict(buf,colors,cols){
   return out;
 }
 async function compressKeep(f,q,sc,label){
-  const P=PDFLib, doc=await P.PDFDocument.load(f.bytes,{ignoreEncryption:true,updateMetadata:false}), ctx=doc.context, items=[], nm=o=>o&&o.toString(), N=x=>P.PDFName.of(x);
+  const P=PDFLib, doc=await P.PDFDocument.load(f.bytes,{updateMetadata:false}), ctx=doc.context, items=[], nm=o=>o&&o.toString(), N=x=>P.PDFName.of(x);
   const all=ctx.enumerateIndirectObjects(), skip=new Set();
   const dg={total:f.bytes.length,img:0,jpg:{n:0,b:0},fl:{n:0,b:0},other:{n:0,b:0},small:{n:0,b:0}};
   for(const [,obj] of all){ if(obj instanceof P.PDFRawStream&&nm(obj.dict.get(N("Subtype")))==="/Image"){ for(const key of ["SMask","Mask"]){const v=obj.dict.get(N(key)); if(v instanceof P.PDFRef) skip.add(v.toString())} } }
@@ -1756,8 +1789,8 @@ async function run(k){
       if(!list.length) throw new Error("Tidak ada halaman untuk digabung.");
       setSt("Menggabungkan…"); const out=await PDFLib.PDFDocument.create(), docs=new Map();
       for(const p of list){
-        let d=docs.get(p.f); if(!d){d=await PDFLib.PDFDocument.load(p.f.bytes,{ignoreEncryption:true});docs.set(p.f,d)}
-        const [pg]=await out.copyPages(d,[p.i]); out.addPage(pg);
+        let d=docs.get(p.f); if(!d){d=await PDFLib.PDFDocument.load(p.f.bytes);docs.set(p.f,d)}
+        const [pg]=await salinHalaman(out,d,[p.i]); out.addPage(pg);
       }
       showRes([{name:files[0].name.replace(/\.\w+$/,"")+"-gabungan.pdf",bytes:await out.save()}]); setSt("Selesai: "+out.getPageCount()+" halaman.");
     }
@@ -1779,7 +1812,7 @@ async function run(k){
     }
     if(k==="split"&&$("#sfmt").value!=="jpg"){
       const mode=$("#smode").value, b=base(f.name), items=[];
-      const src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}); setSt("Memproses…");
+      const src=await PDFLib.PDFDocument.load(f.bytes); setSt("Memproses…");
       if(mode==="each"){const txt=$("#ranges").value.trim();const idx=txt?[...new Set(parseRanges(txt,f.pages).flatMap(r=>r.idx))].sort((a,c)=>a-c):Array.from({length:f.pages},(_,i)=>i);for(const i of idx) items.push({name:b+"-hlm"+(i+1)+".pdf",bytes:await extract(src,[i])})}
       else{
         const rs=parseRanges($("#ranges").value,f.pages);
@@ -1802,7 +1835,7 @@ async function run(k){
       const idx=txt?[...new Set(parseRanges(txt,f.pages).flatMap(r=>r.idx))].sort((a,c)=>a-c):Array.from({length:f.pages},(_,i)=>i);
       const fmt=$("#pnFmt").value, pos=$("#pnPos").value, h=$("#pnCol").value, col=PDFLib.rgb(parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255);
       setSt("Menambahkan nomor…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica), pgs=doc.getPages(), last=start+idx.length-1;
+      const doc=await PDFLib.PDFDocument.load(f.bytes), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica), pgs=doc.getPages(), last=start+idx.length-1;
       idx.forEach((i,j)=>{
         const n=start+j, t=fmt==="n"?""+n:fmt==="h"?"Halaman "+n:fmt==="nt"?n+" / "+last:"Halaman "+n+" dari "+last;
         const {width:W,height:H}=pgs[i].getSize(), w=font.widthOfTextAtSize(t,size), m=28;
@@ -1813,7 +1846,7 @@ async function run(k){
     }
     if(k==="sign"){
       const sg=await sgGet(); setSt("Menempel tanda tangan…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), im=sg.png?await doc.embedPng(sg.bytes):await doc.embedJpg(sg.bytes), pg=doc.getPages()[sgPg];
+      const doc=await PDFLib.PDFDocument.load(f.bytes), im=sg.png?await doc.embedPng(sg.bytes):await doc.embedJpg(sg.bytes), pg=doc.getPages()[sgPg];
       if(pg.getRotation().angle) throw new Error("Halaman ini punya rotasi bawaan, sehingga posisi tanda tangan belum bisa dipastikan. Pilih halaman lain.");
       const {width:W,height:H}=pg.getSize(), P=sgPos||{x:.69,w:.25,y:null}, w=P.w*W, h=w*im.height/im.width, x=P.x*W, y=P.y==null?36:H-P.y*H-h;
       pg.drawImage(im,{x,y,width:w,height:h});
@@ -1822,7 +1855,7 @@ async function run(k){
     if(k==="addt"){
       if(txFile!==f) throw new Error("Pilih berkas lebih dulu.");
       const its=txItems.filter(x=>x.text&&x.text.trim()); if(!its.length) throw new Error("Belum ada teks. Klik \"Tambah teks di halaman ini\" dulu.");
-      setSt("Menulis teks…"); const P=PDFLib, doc=await P.PDFDocument.load(f.bytes,{ignoreEncryption:true}), pgs=doc.getPages(), SF=P.StandardFonts, fm={helv:SF.Helvetica,helvb:SF.HelveticaBold,times:SF.TimesRoman,timesb:SF.TimesRomanBold,cour:SF.Courier}, fonts={};
+      setSt("Menulis teks…"); const P=PDFLib, doc=await P.PDFDocument.load(f.bytes), pgs=doc.getPages(), SF=P.StandardFonts, fm={helv:SF.Helvetica,helvb:SF.HelveticaBold,times:SF.TimesRoman,timesb:SF.TimesRomanBold,cour:SF.Courier}, fonts={};
       for(const it of its){
         const pg=pgs[it.pg]; if(pg.getRotation().angle) throw new Error("Halaman "+(it.pg+1)+" punya rotasi bawaan, sehingga posisi teks belum bisa dipastikan.");
         const fo=fonts[it.font]||(fonts[it.font]=await doc.embedFont(fm[it.font])), {width:W,height:H}=pg.getSize(), hx=it.color.replace("#",""), col=P.rgb(parseInt(hx.slice(0,2),16)/255,parseInt(hx.slice(2,4),16)/255,parseInt(hx.slice(4,6),16)/255);
@@ -1900,7 +1933,7 @@ async function run(k){
       const wUrl=lib.build(lang), worker=await lib.Tesseract.createWorker(lang,1,{workerBlobURL:false,workerPath:wUrl,corePath:"https://core.local/core.js",langPath:"https://lang.local/l",cacheMethod:"none",gzip:false,logger:m=>{if(m.status==="recognizing text") setSt("OCR halaman "+cur+" dari "+idx.length+"… "+Math.round(m.progress*100)+"%")}});
       try{
         if(!f.pdfP) f.pdfP=pdfjsLib.getDocument({data:f.bytes.slice()}).promise; const pdf=await f.pdfP;
-        const P=PDFLib, doc=asPdf?await P.PDFDocument.load(f.bytes,{ignoreEncryption:true}):null, font=asPdf?await doc.embedFont(P.StandardFonts.Helvetica):null, pgs=asPdf?doc.getPages():null, txt=[]; let nW=0;
+        const P=PDFLib, doc=asPdf?await P.PDFDocument.load(f.bytes):null, font=asPdf?await doc.embedFont(P.StandardFonts.Helvetica):null, pgs=asPdf?doc.getPages():null, txt=[]; let nW=0;
         const okc=asPdf?new Set(font.getCharacterSet()):null;
         for(const i of idx){
           cur=idx.indexOf(i)+1; setSt("Menyiapkan halaman "+cur+" dari "+idx.length+"…");
@@ -1927,7 +1960,7 @@ async function run(k){
     }
     if(k==="meta"){
       setSt("Memproses…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true,updateMetadata:false}), clr=$("#mtClr").checked;
+      const doc=await PDFLib.PDFDocument.load(f.bytes,{updateMetadata:false}), clr=$("#mtClr").checked;
       doc.setTitle($("#mtT").value.trim()); doc.setAuthor($("#mtA").value.trim()); doc.setSubject($("#mtS").value.trim());
       doc.setKeywords($("#mtK").value.split(",").map(x=>x.trim()).filter(Boolean));
       if(clr){doc.setTitle("");doc.setAuthor("");doc.setSubject("");doc.setKeywords([]);doc.setCreator("");doc.setProducer("")}
@@ -1980,7 +2013,7 @@ async function run(k){
       setSt(needle?"Selesai: "+nHit+" kecocokan.":"Selesai: ringkasan siap.");
     }
     if(k==="cln"){
-      const P=PDFLib, N=x=>P.PDFName.of(x), doc=await P.PDFDocument.load(f.bytes,{ignoreEncryption:true,updateMetadata:false}), ctx=doc.context, cat=doc.catalog, pgs=doc.getPages(), st={ann:0,bm:0,js:0,meta:0};
+      const P=PDFLib, N=x=>P.PDFName.of(x), doc=await P.PDFDocument.load(f.bytes,{updateMetadata:false}), ctx=doc.context, cat=doc.catalog, pgs=doc.getPages(), st={ann:0,bm:0,js:0,meta:0};
       const wMeta=$("#clMeta").checked, wAnn=$("#clAnn").checked, wBm=$("#clBm").checked, wJs=$("#clJs").checked;
       if(!(wMeta||wAnn||wBm||wJs)) throw new Error("Pilih minimal satu jenis data yang dibersihkan.");
       setSt("Membersihkan…");
@@ -2017,7 +2050,7 @@ async function run(k){
     if(k==="crop"){
       if(cpFile!==f) throw new Error("Pilih berkas lebih dulu.");
       setSt("Memotong…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), pgs=doc.getPages(), idx=$("#cpMode").value==="one"?[cpPg]:pgs.map((_,i)=>i);
+      const doc=await PDFLib.PDFDocument.load(f.bytes), pgs=doc.getPages(), idx=$("#cpMode").value==="one"?[cpPg]:pgs.map((_,i)=>i);
       for(const i of idx){
         const pg=pgs[i]; if(pg.getRotation().angle) throw new Error("Halaman "+(i+1)+" punya rotasi bawaan, sehingga area potong belum bisa dipastikan. Pakai opsi \"Hanya halaman yang tampil\" pada halaman lain.");
         const bx=pg.getCropBox();
@@ -2030,10 +2063,11 @@ async function run(k){
       const tot=rdCount(); if(!tot) throw new Error("Belum ada kotak sensor. Seret di pratinjau untuk menggambar kotak.");
       const dpi=Number($("#rdDpi").value)||150;
       if(!f.pdfP) f.pdfP=pdfjsLib.getDocument({data:f.bytes.slice()}).promise;
-      const pdf=await f.pdfP, src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), out=await PDFLib.PDFDocument.create(); let nr=0;
+      const pdf=await f.pdfP, src=await PDFLib.PDFDocument.load(f.bytes), out=await PDFLib.PDFDocument.create(); let nr=0;
+      const polos=[...Array(f.pages).keys()].filter(i=>!(rdR[i]||[]).length), salinan=await salinHalaman(out,src,polos), utuh=new Map(polos.map((i,n)=>[i,salinan[n]]));
       for(let i=0;i<f.pages;i++){
         const rs=rdR[i]||[]; setSt("Memproses halaman "+(i+1)+" dari "+f.pages+"…");
-        if(!rs.length){const [cp]=await out.copyPages(src,[i]);out.addPage(cp);continue}
+        if(!rs.length){out.addPage(utuh.get(i));continue}
         const pj=await pdf.getPage(i+1), v1=pj.getViewport({scale:1}), v=pj.getViewport({scale:dpi/72});
         const c=document.createElement("canvas"); c.width=Math.ceil(v.width); c.height=Math.ceil(v.height);
         const x=c.getContext("2d"); x.fillStyle="#fff"; x.fillRect(0,0,c.width,c.height);
@@ -2047,7 +2081,7 @@ async function run(k){
     if(k==="nup"){
       const N=Number($("#nuN").value)||4, ori=$("#nuOri").value, sz=$("#nuSz").value, m=Number($("#nuMar").value)||0, gap=8, bd=$("#nuBd").checked;
       setSt("Menyusun halaman…");
-      const src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), pgs=src.getPages(), out=await PDFLib.PDFDocument.create(), emb=await out.embedPages(pgs);
+      const src=await PDFLib.PDFDocument.load(f.bytes), pgs=src.getPages(), out=await PDFLib.PDFDocument.create(), emb=await out.embedPages(pgs);
       const rot=pgs.map(q=>((q.getRotation().angle%360)+360)%360), disp=emb.map((e,i)=>rot[i]%180?[e.height,e.width]:[e.width,e.height]);
       const land=ori==="land"||(ori==="auto"&&(N===2||N===6));
       let [SW,SH]=sz==="a4"?[595.28,841.89]:[disp[0][0],disp[0][1]];
@@ -2076,7 +2110,7 @@ async function run(k){
       const col=PDFLib.rgb(parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255);
       const tgl=new Date().toLocaleDateString("id-ID",{day:"numeric",month:"long",year:"numeric"});
       setSt("Menambahkan teks…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica), pgs=doc.getPages();
+      const doc=await PDFLib.PDFDocument.load(f.bytes), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica), pgs=doc.getPages();
       for(const i of idx){
         const pg=pgs[i]; if(pg.getRotation().angle) throw new Error("Halaman "+(i+1)+" punya rotasi bawaan, sehingga posisi teks belum bisa dipastikan. Kecualikan halaman itu lewat kolom Halaman.");
         const {width:W,height:H}=pg.getSize();
@@ -2105,12 +2139,12 @@ async function run(k){
       if(!blX.size) throw new Error("Tidak ada halaman yang ditandai untuk dihapus.");
       if(blX.size>=f.pages) throw new Error("Semua halaman ditandai. Sisakan minimal satu halaman.");
       setSt("Memproses…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}); [...blX].sort((a,b)=>b-a).forEach(i=>doc.removePage(i));
+      const src=await PDFLib.PDFDocument.load(f.bytes), doc=await PDFLib.PDFDocument.create(); (await salinHalaman(doc,src,src.getPageIndices().filter(i=>![...blX].includes(i)))).forEach(p=>doc.addPage(p));
       showRes([{name:base(f.name)+"-tanpa-kosong.pdf",bytes:await doc.save()}]); setSt("Selesai: "+blX.size+" halaman dihapus, tersisa "+(f.pages-blX.size)+".");
     }
     if(k==="exi"){
       const P=PDFLib, N=x=>P.PDFName.of(x), nm=o=>o&&o.toString(), num=o=>o&&o.asNumber?o.asNumber():0, minpx=$("#exMin").checked?64:1;
-      const doc=await P.PDFDocument.load(f.bytes,{ignoreEncryption:true}), ctx=doc.context, all=ctx.enumerateIndirectObjects(), skip=new Set(), out=[]; let skipped=0, seen=0;
+      const doc=await P.PDFDocument.load(f.bytes), ctx=doc.context, all=ctx.enumerateIndirectObjects(), skip=new Set(), out=[]; let skipped=0, seen=0;
       const isImg=o=>o instanceof P.PDFRawStream&&nm(o.dict.get(N("Subtype")))==="/Image";
       for(const [,o] of all){ if(isImg(o)) for(const key of ["SMask","Mask"]){const v=o.dict.get(N(key)); if(v instanceof P.PDFRef) skip.add(v.toString())} }
       const pad=n=>String(n).padStart(3,"0"), unPng=(d,w,n)=>{const rb=w*n,h=Math.floor(d.length/(rb+1)),o=new Uint8Array(h*rb);for(let y=0;y<h;y++){const ft=d[y*(rb+1)];for(let x=0;x<rb;x++){const v=d[y*(rb+1)+1+x],a=x>=n?o[y*rb+x-n]:0,b=y?o[(y-1)*rb+x]:0,c=(x>=n&&y)?o[(y-1)*rb+x-n]:0;let r;if(ft===0)r=v;else if(ft===1)r=v+a;else if(ft===2)r=v+b;else if(ft===3)r=v+((a+b)>>1);else{const p=a+b-c,pa=Math.abs(p-a),pb=Math.abs(p-b),pc=Math.abs(p-c);r=v+(pa<=pb&&pa<=pc?a:pb<=pc?b:c)}o[y*rb+x]=r&255}}return o};
@@ -2144,10 +2178,10 @@ async function run(k){
     if(k==="order"){
       if(odFile!==f) throw new Error("Pilih berkas lebih dulu.");
       setSt("Menyusun halaman…");
-      const src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), out=await PDFLib.PDFDocument.create(), sz=odL.map(it=>it.s>=0?src.getPage(it.s).getSize():null);
+      const src=await PDFLib.PDFDocument.load(f.bytes), out=await PDFLib.PDFDocument.create(), sz=odL.map(it=>it.s>=0?src.getPage(it.s).getSize():null);
       let first=sz.find(Boolean)||{width:595.28,height:841.89}, prev=null;
       for(let i=0;i<odL.length;i++){
-        if(odL[i].s>=0){const [cp]=await out.copyPages(src,[odL[i].s]); if(odL[i].r) cp.setRotation(PDFLib.degrees((((cp.getRotation().angle||0)+odL[i].r)%360+360)%360)); out.addPage(cp); prev=sz[i]}
+        if(odL[i].s>=0){const [cp]=await salinHalaman(out,src,[odL[i].s]); if(odL[i].r) cp.setRotation(PDFLib.degrees((((cp.getRotation().angle||0)+odL[i].r)%360+360)%360)); out.addPage(cp); prev=sz[i]}
         else{const z=prev||first; out.addPage([z.width,z.height])}
       }
       showRes([{name:base(f.name)+"-atur.pdf",bytes:await out.save()}]); setSt("Selesai: "+odL.length+" halaman"+(odL.some(x=>x.r)?", "+odL.filter(x=>x.r&&x.s>=0).length+" diputar":"")+".");
@@ -2155,7 +2189,7 @@ async function run(k){
     if(k==="resz"){
       const SZ={a4:[595.28,841.89],a3:[841.89,1190.55],a5:[419.53,595.28],letter:[612,792],legal:[612,1008]}, [TW,TH]=SZ[$("#rzSz").value], ori=$("#rzOri").value, m=Number($("#rzMar").value)||0, fill=$("#rzMode").value==="fill";
       setSt("Mengubah ukuran…");
-      const src=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), pgs=src.getPages(), out=await PDFLib.PDFDocument.create(), emb=await out.embedPages(pgs);
+      const src=await PDFLib.PDFDocument.load(f.bytes), pgs=src.getPages(), out=await PDFLib.PDFDocument.create(), emb=await out.embedPages(pgs);
       pgs.forEach((q,i)=>{
         const a=((q.getRotation().angle%360)+360)%360, e=emb[i], [dw,dh]=a%180?[e.height,e.width]:[e.width,e.height];
         const land=ori==="land"||(ori==="auto"&&dw>dh), [W,H]=land?[TH,TW]:[TW,TH], sc=fill?Math.max(W/dw,H/dh):Math.min((W-2*m)/dw,(H-2*m)/dh);
@@ -2167,7 +2201,7 @@ async function run(k){
       if(frmFile!==f) throw new Error("Pilih berkas lebih dulu.");
       if(!frmGet.length) throw new Error("PDF ini tidak punya kolom formulir yang bisa diisi.");
       setSt("Mengisi formulir…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true}), form=doc.getForm(), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica); let n=0; const bad=[];
+      const doc=await PDFLib.PDFDocument.load(f.bytes), form=doc.getForm(), font=await doc.embedFont(PDFLib.StandardFonts.Helvetica); let n=0; const bad=[];
       for(const g of frmGet){const v=g.read(); if(!g.changed(v)) continue; try{g.apply(form.getField(g.name),v); n++}catch(e){bad.push(g.name)}}
       if(bad.length&&!n) throw new Error("Kolom tidak bisa diisi: "+bad.slice(0,3).join(", ")+".");
       if(!n&&!$("#frmFlat").checked) throw new Error("Belum ada kolom yang diubah.");
@@ -2178,7 +2212,7 @@ async function run(k){
       const o=wmOpts(), txt=$("#wmPages").value.trim();
       const idx=txt?[...new Set(parseRanges(txt,f.pages).flatMap(r=>r.idx))].sort((a,c)=>a-c):Array.from({length:f.pages},(_,i)=>i);
       setSt("Menambahkan watermark…");
-      const doc=await PDFLib.PDFDocument.load(f.bytes,{ignoreEncryption:true});
+      const doc=await PDFLib.PDFDocument.load(f.bytes);
       await applyWM(doc,idx,o);
       showRes([{name:base(f.name)+"-watermark.pdf",bytes:await doc.save()}]); setSt("Selesai: watermark di "+idx.length+" halaman.");
     }
@@ -2216,7 +2250,7 @@ async function run(k){
       else setSt(fmt(before)+" → "+fmt(after)+" (hemat "+pct+"%)."+note+ok,note?"warn":"");
       showRes([{name:base(f.name)+"-kompres.pdf",bytes}]);
     }
-  }catch(e){ setSt(e&&e.message||String(e),"err") }
+  }catch(e){ setSt(/is encrypted/i.test(e&&e.message||"")?"PDF ini terkunci (berpassword atau dibatasi izinnya), jadi alat ini tidak bisa mengubahnya. Buka kuncinya dulu, lalu tambahkan lagi.":e&&e.message||String(e),"err") }
   go.disabled=false;
 }
 let mUrl=null, art="bg";

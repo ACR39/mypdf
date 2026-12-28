@@ -1,5 +1,5 @@
 (async()=>{
- const V="1.1.0";
+ const V="1.1.1";
  const url=p=>new URL(p+"?v="+V,document.baseURI).href;
  await new Promise((ok,er)=>{const t=document.createElement("script");t.src=url("lib/pdf-lib.js");t.onload=ok;t.onerror=()=>er(new Error("pdf-lib gagal dimuat"));document.head.append(t)});
  window.pdfjsLib=await import(url("lib/pdf.mjs"));
